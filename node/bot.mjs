@@ -33,6 +33,14 @@ const NO_NEW_AT = DEADLINE - 90 * 60_000; // no fresh risk in the last 90 min
 
 const COINS = ['BTC', 'ETH', 'SOL'];
 const symbolOf = (coin) => `${coin}-PERP.HYPERLIQUID`;
+// Venue qty increments (GET /v1/instruments, verified 2026-12-30):
+// BTC 0.00001, ETH 0.0001, SOL 0.01. A partial-reduce qty finer than the
+// increment is refused 422 qty_increment, so floor to these decimals.
+const QTY_DECIMALS = { BTC: 5, ETH: 4, SOL: 2 };
+function floorQty(coin, qty) {
+  const scale = 10 ** QTY_DECIMALS[coin];
+  return (Math.floor(qty * scale + 1e-9) / scale).toFixed(QTY_DECIMALS[coin]);
+}
 
 // Risk budget, as fractions of equity.
 const MAX_PER_COIN = 0.16; // one coin, either direction
@@ -158,10 +166,12 @@ async function moveToward(state, coin, targetUsd, position, price, equity) {
   } else {
     // Reducing or flipping: close first with exact qty, flip next cycle.
     const closeQty = Math.min(Math.abs(position.qty), Math.abs(capped) / price);
+    const qtyText = floorQty(coin, closeQty);
+    if (!(Number(qtyText) > 0)) return;
     await placeOrder(state, {
       symbol,
       side: position.qty > 0 ? 'sell' : 'buy',
-      qty: closeQty.toFixed(6),
+      qty: qtyText,
     });
   }
 }
