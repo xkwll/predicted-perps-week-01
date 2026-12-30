@@ -191,13 +191,31 @@ async function cycle(state) {
     let gross = 0;
     for (const coin of COINS) {
       const end = now;
-      const candles = await hyperliquid({
-        type: 'candleSnapshot',
-        req: { coin, interval: '15m', startTime: end - 20 * 3600_000, endTime: end },
-      });
-      const closes = (candles || []).map((c) => Number(c.c)).filter((v) => v > 0);
+      let closes = [];
+      try {
+        const candles = await hyperliquid({
+          type: 'candleSnapshot',
+          req: { coin, interval: '15m', startTime: end - 20 * 3600_000, endTime: end },
+        });
+        closes = (candles || []).map((c) => Number(c.c)).filter((v) => v > 0);
+      } catch (err) {
+        // One coin's candle fetch failing must not abort the whole cycle:
+        // hold that coin's current position (target = current value is
+        // approximated by leaving it out of targets below via score 0 and
+        // the rebalance band), and let the other coins trade.
+        log(coin, 'candle fetch failed, holding:', err.message);
+      }
       let score = trendScore(closes);
       if ((state.cooldown[coin] || 0) > now) score = 0;
+      if (closes.length < 40) {
+        // No usable candles: hold whatever is open instead of flattening
+        // on missing data. Target the current marked value.
+        const held = positions.get(symbolOf(coin)) || { qty: 0 };
+        targets.set(coin, held.qty * Number(mids[coin] || 0));
+        gross += Math.abs(targets.get(coin));
+        log(coin, 'no candles, holding target $', targets.get(coin).toFixed(0));
+        continue;
+      }
       const frac = Math.sign(score) * Math.min(MAX_PER_COIN, 0.05 + 0.11 * Math.abs(score));
       targets.set(coin, score === 0 ? 0 : frac * equity);
       gross += Math.abs(targets.get(coin));
