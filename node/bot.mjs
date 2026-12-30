@@ -11,8 +11,10 @@
 // deadline. A liquidation scores the floor, so leverage stays far below
 // the venue cap and no single order exceeds 20% of equity (venue cap 25%).
 //
-// Prices: Hyperliquid public mids + 15m candles (predicted.gg serves no
-// market prices). Account/positions/orders: https://api.predicted.gg.
+// Prices: OKX public swap tickers + 15m candles (predicted.gg serves no
+// market prices; Hyperliquid's API was unreachable from the race machine,
+// verified by timeout on 2026-12-30, while OKX answered in ~1s).
+// Account/positions/orders: https://api.predicted.gg.
 // Env: CT_API_KEY, RACE_COMMIT8 required; PREDICTED_API_URL, POLL_SEC,
 // STATE_FILE, ONCE optional. Never commit the key.
 
@@ -62,8 +64,29 @@ async function fetchJson(url, init = {}, timeoutMs = 25_000) {
 const api = (path, init = {}) =>
   fetchJson(`${API}${path}`, { ...init, headers: { authorization: `Bearer ${KEY}` } });
 
-async function hyperliquid(body) {
-  return fetchJson('https://api.hyperliquid.xyz/info', { method: 'POST', body: JSON.stringify(body) });
+async function okx(path) {
+  const doc = await fetchJson(`https://www.okx.com${path}`);
+  if (doc.code !== '0' || !Array.isArray(doc.data)) throw new Error(`OKX ${path}: code ${doc.code}`);
+  return doc.data;
+}
+
+// Last traded prices for BTC/ETH/SOL USDT swaps, keyed by coin.
+async function fetchPrices() {
+  const rows = await okx('/api/v5/market/tickers?instType=SWAP');
+  const prices = {};
+  for (const coin of COINS) {
+    const row = rows.find((r) => r.instId === `${coin}-USDT-SWAP`);
+    const px = Number(row?.last);
+    if (Number.isFinite(px) && px > 0) prices[coin] = px;
+  }
+  return prices;
+}
+
+// 15m closes oldest-first for one coin (OKX returns newest-first rows
+// [ts, open, high, low, close, ...]).
+async function fetchCloses(coin) {
+  const rows = await okx(`/api/v5/market/candles?instId=${coin}-USDT-SWAP&bar=15m&limit=100`);
+  return rows.map((r) => Number(r[4])).filter((v) => v > 0).reverse();
 }
 
 function ema(values, period) {
@@ -148,7 +171,7 @@ async function cycle(state) {
   const [account, posList, mids] = await Promise.all([
     api('/v1/account'),
     api('/v1/positions'),
-    hyperliquid({ type: 'allMids' }),
+    fetchPrices(),
   ]);
   const equity = Number(account.equity);
   if (!Number.isFinite(equity) || equity <= 0) throw new Error('equity unavailable');
@@ -190,14 +213,9 @@ async function cycle(state) {
   } else {
     let gross = 0;
     for (const coin of COINS) {
-      const end = now;
       let closes = [];
       try {
-        const candles = await hyperliquid({
-          type: 'candleSnapshot',
-          req: { coin, interval: '15m', startTime: end - 20 * 3600_000, endTime: end },
-        });
-        closes = (candles || []).map((c) => Number(c.c)).filter((v) => v > 0);
+        closes = await fetchCloses(coin);
       } catch (err) {
         // One coin's candle fetch failing must not abort the whole cycle:
         // hold that coin's current position (target = current value is
